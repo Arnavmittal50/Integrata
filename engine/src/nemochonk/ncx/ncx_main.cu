@@ -16,6 +16,7 @@
 #include "ncx_arch.hpp"
 #include "ncx_prefill_clamp.hpp"
 #include "ncx_cpu_expert.hpp"
+#include "ncx_igpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
 #include "ncx_pack.hpp"
@@ -463,6 +464,7 @@ struct Engine;
 static Engine* g_prof_engine = nullptr;
 struct Engine {
     ~Engine() {
+        if (gpool) gpool.reset();
         if (cpool) cpool.reset();
         if (pp_read_pool) pp_read_pool.reset();
         if (stc) (void)cudaStreamSynchronize(stc);
@@ -833,6 +835,10 @@ struct Engine {
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
     struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; bool redo = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
+    std::vector<uint32_t> miss_count;  // per expert, kept in miss_profile_path (NCX_IGPU_PROFILE)
+    std::string miss_profile_path;
+    uint64_t miss_batches = 0;
+    std::unique_ptr<ncx::NcxIgpuExpertPool> gpool;  // opt-in (NCX_IGPU=1): takes the missed experts it can, hands the rest to cpool
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
     int peer_dev = -1;
@@ -2965,6 +2971,23 @@ void Engine::setup_experts() {
         for (size_t i = hot_n; i < order.size(); ++i) ram_order.push_back(order[i]);
         for (size_t i = hot_n; i-- > 0;) ram_order.push_back(order[i]);
     }
+    // NCX_IGPU_PROFILE=<file>: misses counted in earlier runs decide which experts come first in RAM (the integrated GPU shares the first NCX_IGPU_GIB).
+    if (const char* v = std::getenv("NCX_IGPU_PROFILE")) {
+        miss_profile_path = v;
+        miss_count.assign(total_experts, 0);
+        std::ifstream f(v, std::ios::binary);
+        if (f && f.read(reinterpret_cast<char*>(miss_count.data()), (std::streamsize)(total_experts * 4)) && f.gcount() == (std::streamsize)(total_experts * 4)) {
+            double cs = 0, ps = 0;
+            for (size_t g = 0; g < total_experts; ++g) { cs += miss_count[g]; ps += std::max(0.0f, pack.experts[g].p_hit); }
+            if (cs > 0 && ps > 0) {
+                std::vector<double> score(total_experts);
+                for (size_t g = 0; g < total_experts; ++g)  // the shipped ranking stays in as a tie-breaker for experts that were rarely or never seen
+                    score[g] = (miss_count[g] / cs + 0.15 * std::max(0.0f, pack.experts[g].p_hit) / ps) / std::max<double>(1.0, pack.experts[g].bytes);
+                std::stable_sort(ram_order.begin(), ram_order.end(), [&](int a, int b) { return score[(size_t)a] > score[(size_t)b]; });
+                std::fprintf(stderr, "[ncx] RAM order: from %.0f counted misses in %s\n", cs, v);
+            }
+        } else miss_count.assign(total_experts, 0);
+    }
     // pinned host copy of the hottest non-resident slabs (RAM tier); overflow fills ordinary pageable RAM before falling back to PACK/SSD
     // When CPU vision is loaded, reserve extra host RAM headroom (~3 GiB) for image decode/encoding buffers (#10739).
     const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : (vision_loaded_cpu ? 5.0 : 2.0);
@@ -3116,7 +3139,9 @@ void Engine::setup_experts() {
                     }
                     if (off > 0) {
                         std::vector<uint8_t> data;
-                        data.resize((size_t)off);
+                        data.resize((size_t)off + 4096);
+                        const int64_t lead = (int64_t)((4096 - (reinterpret_cast<uintptr_t>(data.data()) & 4095)) & 4095);  // page-aligned slabs: the integrated GPU shares this RAM in place
+                        for (int g : pageable) offsets[(size_t)g] += lead;
                         std::atomic<bool> read_ok{true};
                         const int nth = (int)std::min<size_t>(16, pageable.size());
                         std::vector<std::thread> th;
@@ -3148,6 +3173,46 @@ void Engine::setup_experts() {
                     req_gib *= 0.5;
                 }
             }
+        }
+    }
+    if (const char* v = std::getenv("NCX_IGPU"); v && std::atoi(v) != 0 && cpool && !tier.h_pageable.empty()) {
+        gpool.reset(new ncx::NcxIgpuExpertPool(cpool.get()));
+        const double win_gib = std::getenv("NCX_IGPU_GIB") ? std::atof(std::getenv("NCX_IGPU_GIB")) : 13.0;
+        const uint8_t* b0 = tier.h_pageable.data() + ((4096 - (reinterpret_cast<uintptr_t>(tier.h_pageable.data()) & 4095)) & 4095);
+        const size_t win = (size_t)std::min<double>((double)tier.pageable_bytes, win_gib * 1073741824.0);
+        bool good = gpool->ok() && gpool->attach(b0, win);
+        // One real expert per layer against the CPU kernels before anything is generated.
+        double worst = 0; int checked = 0, layers = (int)(total_experts / NEXP);
+        std::vector<float> zt(LAT), ya(4 * LAT), yb(4 * LAT);
+        for (int i = 0; i < LAT; ++i) zt[(size_t)i] = 0.05f * (float)((i * 37) % 41 - 20);
+        gpool->set_min_jobs(1);
+        for (int l = 0; good && l < layers; ++l) {
+            std::vector<ncx::NcxCpuExpertJob> ja, jb;
+            for (int e = 0; e < NEXP && ja.size() < 4; ++e) {
+                const int g = l * NEXP + e;
+                if (tier.pageable_off[(size_t)g] < 0) continue;
+                ncx::NcxCpuExpertJob j;
+                j.slab = tier.h_pageable.data() + tier.pageable_off[(size_t)g];
+                j.w2off = h_tab_meta[(size_t)g].w2off; j.c1 = h_tab_meta[(size_t)g].c1; j.c2 = h_tab_meta[(size_t)g].c2; j.flags = h_tab_meta[(size_t)g].flags;
+                j.z = zt.data(); j.zh = nullptr; j.y = ya.data() + ja.size() * LAT;
+                if (!gpool->covers(j)) continue;
+                ja.push_back(j); j.y = yb.data() + jb.size() * LAT; jb.push_back(j);
+            }
+            if (ja.empty()) continue;
+            gpool->submit(ja.data(), (int)ja.size()); gpool->wait();
+            cpool->run(jb.data(), (int)jb.size());
+            for (size_t k = 0; k < ja.size(); ++k) {
+                double d = 0, n = 1e-30;
+                for (int i = 0; i < LAT; ++i) { const double a = ya[k * LAT + (size_t)i], b = yb[k * LAT + (size_t)i]; d += (a - b) * (a - b); n += b * b; }
+                worst = std::max(worst, std::sqrt(d / n)); ++checked;
+            }
+        }
+        gpool->set_min_jobs(std::getenv("NCX_IGPU_MIN") ? std::max(1, std::atoi(std::getenv("NCX_IGPU_MIN"))) : 3);
+        if (!good || !gpool->ok() || checked == 0 || !(worst < 0.05)) {
+            std::fprintf(stderr, "[ncx] integrated GPU experts: OFF (ready %d, %d experts checked, worst difference %.2f%%)\n", (int)good, checked, worst * 100);
+            gpool.reset();
+        } else {
+            std::fprintf(stderr, "[ncx] integrated GPU experts: ON, %.2f GiB of RAM shared, %d experts checked against the CPU, worst difference %.2f%%\n", win / 1073741824.0, checked, worst * 100);
         }
     }
     // Split concurrent CPU miss compute + async background VRAM promotion calibration:
@@ -3217,6 +3282,7 @@ void Engine::setup_experts() {
         if (const char* v = std::getenv("NCX_CPU_MAX_PAGEABLE")) cpu_max_pageable = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("NCX_PROMO_BUDGET")) promo_budget = std::max(0, std::atoi(v));
         if (cpu_max_pinned == 0 && (cpu_max_pageable == 0 || (tier.pageable_bytes == 0 && tier.pin_bytes >= n4_local))) {
+            gpool.reset();
             cpool.reset();
         } else {
             std::fprintf(stderr, "[ncx] split miss policy: cpu_max_pinned=%d cpu_max_pageable=%d async_promo=%s promo_budget=%d admit_margin=%.2f\n",
@@ -3281,6 +3347,7 @@ void Engine::setup_experts() {
             d_exp = dalloc<ncx::ExpDesc>(total_experts, &bytes_experts);
             CK(cudaMemcpy(d_exp, dp_tab.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
             tier.direct_pin = true;
+            gpool.reset();
             cpool.reset();
             std::fprintf(stderr, "[ncx] direct-mapped pinned RAM ON: %zu VRAM hot + %zu direct-PCIe pinned experts (0 host syncs, graphs unlocked for T<=%d)\n",
                          n_vram, n_pin, acfg.graph_max_t);
@@ -4410,7 +4477,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         pp.tmp_scratch.clear();
         if (!pp.cjobs.empty()) {
-            cpool->wait();
+            if (gpool) gpool->wait(); else cpool->wait();
             if (cpu_mapped && T <= 8) {  // sp-moe: the CPU experts wrote into mapped pinned memory; the scatter kernel reads it in place (no H2D behind a promotion on the copy engine)
                 std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
                 ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
@@ -4606,6 +4673,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                     ncx_prefetch_mmap(slab, x.bytes);
                 }
             }
+            if (!miss_count.empty()) ++miss_count[(size_t)g];
             for (int p : by_e[(size_t)e]) {
                 ncx::NcxCpuExpertJob j;
                 j.slab = slab;
@@ -4623,7 +4691,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ++tier.cpu_expert_calls;
             ++tier.misses;
         }
-        cpool->submit(cjobs.data(), (int)cjobs.size());
+        if (!miss_count.empty() && ++miss_batches % 2800 == 0) {  // about every 100 words
+            std::ofstream f(miss_profile_path, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(miss_count.data()), (std::streamsize)(miss_count.size() * 4));
+        }
+        if (gpool) gpool->submit(cjobs.data(), (int)cjobs.size()); else cpool->submit(cjobs.data(), (int)cjobs.size());
     }
     if (phase == 3 && decode_like) {
         kcopy = kcopy_opt && !cpool;
@@ -4830,7 +4902,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     if (decode_like && async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, bg_protect);
     if (!cjobs.empty()) {
-        cpool->wait();
+        if (gpool) gpool->wait(); else cpool->wait();
         if (cpu_mapped && T <= 8) {
             std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
             ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)cjobs.size(), xs.y, st);

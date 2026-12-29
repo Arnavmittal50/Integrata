@@ -1,3 +1,7 @@
+> **Unofficial experimental fork.** This branch lets an AMD integrated GPU compute NemoChonk experts that are not on
+> the NVIDIA card. Read [IGPU-EXPERTS.md](IGPU-EXPERTS.md) first. The install steps below are for the original
+> [Strata](https://github.com/Niko1221/Strata) and do not include this change.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
