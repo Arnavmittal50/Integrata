@@ -1,9 +1,15 @@
 # Integrata
 
-A fork of [Strata](https://github.com/Niko1221/Strata) that puts your AMD integrated graphics to work.
+A fork of [Strata](https://github.com/Niko1221/Strata) that uses AMD integrated graphics instead of the CPU for experts not in VRAM. 
 
-NemoChonk 95B doesn't fit on a small graphics card, so the CPU normally computes the parts that are left over.
-My laptop has a decent integrated GPU that was sitting idle, so this fork gives it most of that work instead.
+I have a laptop with an RTX 4050 6gb and 32gb ram, while running local models like qwen 35 and mistral 5 nano, i found that strata put most of the model on my cpu and its ram. 
+My bottleneck on mistral 5 nano ended up being my CPU compute, especially at heavier quantization where the cpu struggled to unpack the weights. So I decided to try using my 890M iGPU which shared the same 32gb memory to replace the CPU. I ended up seeing tokens per second on coding go from 20 - 40. 
+There were a few main reasons
+- Very little of mistral 5 nano was on my vram, so the CPU had to do a lot of work each token meaning that there was a lot of room for speedup
+- Each time the iGPU is given a task, it takes about 100 microseconds to start doing it, but each expert it does after that is considerably faster than cpu.
+- Due to this, models with heavy quantization that mostly overflow to ram is where the biggest improvements will lie.
+- Additionally, using the iGPU greatly increased the speed of verifying MTP.
+    - Before using the iGPU, MTP actually lowered my TPS, but with the iGPU it resulted in a 30% gain. 
 
 It's an experiment. It has only been tested on my laptop, so expect rough edges.
 
