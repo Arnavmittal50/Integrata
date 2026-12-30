@@ -839,6 +839,11 @@ struct Engine {
     std::string miss_profile_path;
     uint64_t miss_batches = 0;
     std::unique_ptr<ncx::NcxIgpuExpertPool> gpool;  // opt-in (NCX_IGPU=1): takes the missed experts it can, hands the rest to cpool
+    int igpu_min_jobs = 3;     // fewest experts worth sending to it (NCX_IGPU_MIN)
+    int64_t igpu_ram_end = 0;  // it can read h_pageable up to this offset
+    bool in_igpu_ram(int g) const {
+        return igpu_ram_end > 0 && tier.pageable_off[(size_t)g] >= 0 && tier.pageable_off[(size_t)g] + (int64_t)pack.experts[(size_t)g].bytes <= igpu_ram_end;
+    }
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
     int peer_dev = -1;
@@ -1710,6 +1715,8 @@ struct Engine {
     int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
     int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
     void enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect);
+    void setup_igpu_experts();
+    double igpu_cpu_difference(const std::vector<int>& experts, int& checked);
     void forward(const int* ids, int T);
     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
@@ -2264,6 +2271,68 @@ void Engine::alloc_row_scratch(size_t T) {
 // ---------------------------------------------------------------------------------------------
 // Routed-expert storage: FULL (exact copy of Section 4 in VRAM) when the budget allows, else a POOL of uniform slots.
 // ---------------------------------------------------------------------------------------------
+// Runs the given experts on the integrated GPU and on the CPU with the same input; returns the worst relative difference.
+// `checked` grows by the number of experts the integrated GPU could take.
+double Engine::igpu_cpu_difference(const std::vector<int>& experts, int& checked) {
+    std::vector<float> z(LAT), y_igpu(experts.size() * LAT), y_cpu(experts.size() * LAT);
+    for (int i = 0; i < LAT; ++i) z[(size_t)i] = 0.05f * (float)((i * 37) % 41 - 20);
+    std::vector<ncx::NcxCpuExpertJob> igpu_jobs, cpu_jobs;
+    for (int g : experts) {
+        if (!in_igpu_ram(g)) continue;
+        const ncx::ExpDesc& d = h_tab_meta[(size_t)g];
+        ncx::NcxCpuExpertJob j;
+        j.slab = tier.h_pageable.data() + tier.pageable_off[(size_t)g];
+        j.w2off = d.w2off; j.c1 = d.c1; j.c2 = d.c2; j.flags = d.flags;
+        j.z = z.data(); j.zh = nullptr;
+        if (!gpool->covers(j)) continue;
+        j.y = y_igpu.data() + igpu_jobs.size() * LAT; igpu_jobs.push_back(j);
+        j.y = y_cpu.data() + cpu_jobs.size() * LAT; cpu_jobs.push_back(j);
+    }
+    if (igpu_jobs.empty()) return 0;
+    gpool->set_min_jobs(1);
+    gpool->submit(igpu_jobs.data(), (int)igpu_jobs.size());
+    gpool->wait();
+    gpool->set_min_jobs(igpu_min_jobs);
+    cpool->run(cpu_jobs.data(), (int)cpu_jobs.size());
+    double worst = 0;
+    for (size_t k = 0; k < igpu_jobs.size(); ++k) {
+        double diff = 0, norm = 1e-30;
+        for (size_t i = k * LAT; i < (k + 1) * LAT; ++i) {
+            const double a = y_igpu[i], b = y_cpu[i];
+            diff += (a - b) * (a - b);
+            norm += b * b;
+        }
+        worst = std::max(worst, std::sqrt(diff / norm));
+        ++checked;
+    }
+    return worst;
+}
+
+// NCX_IGPU=1: share the first NCX_IGPU_GIB of the pageable RAM tier with the AMD integrated GPU. It stays off unless up to
+// four real experts per layer give the same result as on the CPU.
+void Engine::setup_igpu_experts() {
+    const char* on = std::getenv("NCX_IGPU");
+    if (!on || std::atoi(on) == 0 || !cpool || tier.h_pageable.empty()) return;
+    gpool.reset(new ncx::NcxIgpuExpertPool(cpool.get()));
+    const double gib = std::getenv("NCX_IGPU_GIB") ? std::atof(std::getenv("NCX_IGPU_GIB")) : 13.0;
+    const size_t bytes = (size_t)std::min<double>((double)tier.pageable_bytes, gib * 1073741824.0);
+    const size_t lead = (4096 - (reinterpret_cast<uintptr_t>(tier.h_pageable.data()) & 4095)) & 4095;
+    if (const char* v = std::getenv("NCX_IGPU_MIN")) igpu_min_jobs = std::max(1, std::atoi(v));
+    bool good = gpool->ok() && gpool->attach(tier.h_pageable.data() + lead, bytes);
+    if (good) igpu_ram_end = (int64_t)(lead + bytes);
+    double worst = 0;
+    int checked = 0;
+    for (int base_g = 0; good && base_g < (int)tier.pageable_off.size(); base_g += NEXP) {
+        std::vector<int> sample;
+        for (int g = base_g; g < base_g + NEXP && sample.size() < 4; ++g) if (in_igpu_ram(g)) sample.push_back(g);
+        worst = std::max(worst, igpu_cpu_difference(sample, checked));
+    }
+    good = good && gpool->ok() && checked > 0 && worst < 0.05;
+    std::fprintf(stderr, "[ncx] integrated GPU experts: %s, %.2f GiB of RAM shared, %d experts checked against the CPU, worst difference %.2f%%\n",
+                 good ? "ON" : "OFF", bytes / 1073741824.0, checked, worst * 100);
+    if (!good) { gpool.reset(); igpu_ram_end = 0; }
+}
+
 void Engine::setup_experts() {
     if (peer_dev >= 0) {
         setup_experts_peer();
@@ -3175,46 +3244,7 @@ void Engine::setup_experts() {
             }
         }
     }
-    if (const char* v = std::getenv("NCX_IGPU"); v && std::atoi(v) != 0 && cpool && !tier.h_pageable.empty()) {
-        gpool.reset(new ncx::NcxIgpuExpertPool(cpool.get()));
-        const double win_gib = std::getenv("NCX_IGPU_GIB") ? std::atof(std::getenv("NCX_IGPU_GIB")) : 13.0;
-        const uint8_t* b0 = tier.h_pageable.data() + ((4096 - (reinterpret_cast<uintptr_t>(tier.h_pageable.data()) & 4095)) & 4095);
-        const size_t win = (size_t)std::min<double>((double)tier.pageable_bytes, win_gib * 1073741824.0);
-        bool good = gpool->ok() && gpool->attach(b0, win);
-        // One real expert per layer against the CPU kernels before anything is generated.
-        double worst = 0; int checked = 0, layers = (int)(total_experts / NEXP);
-        std::vector<float> zt(LAT), ya(4 * LAT), yb(4 * LAT);
-        for (int i = 0; i < LAT; ++i) zt[(size_t)i] = 0.05f * (float)((i * 37) % 41 - 20);
-        gpool->set_min_jobs(1);
-        for (int l = 0; good && l < layers; ++l) {
-            std::vector<ncx::NcxCpuExpertJob> ja, jb;
-            for (int e = 0; e < NEXP && ja.size() < 4; ++e) {
-                const int g = l * NEXP + e;
-                if (tier.pageable_off[(size_t)g] < 0) continue;
-                ncx::NcxCpuExpertJob j;
-                j.slab = tier.h_pageable.data() + tier.pageable_off[(size_t)g];
-                j.w2off = h_tab_meta[(size_t)g].w2off; j.c1 = h_tab_meta[(size_t)g].c1; j.c2 = h_tab_meta[(size_t)g].c2; j.flags = h_tab_meta[(size_t)g].flags;
-                j.z = zt.data(); j.zh = nullptr; j.y = ya.data() + ja.size() * LAT;
-                if (!gpool->covers(j)) continue;
-                ja.push_back(j); j.y = yb.data() + jb.size() * LAT; jb.push_back(j);
-            }
-            if (ja.empty()) continue;
-            gpool->submit(ja.data(), (int)ja.size()); gpool->wait();
-            cpool->run(jb.data(), (int)jb.size());
-            for (size_t k = 0; k < ja.size(); ++k) {
-                double d = 0, n = 1e-30;
-                for (int i = 0; i < LAT; ++i) { const double a = ya[k * LAT + (size_t)i], b = yb[k * LAT + (size_t)i]; d += (a - b) * (a - b); n += b * b; }
-                worst = std::max(worst, std::sqrt(d / n)); ++checked;
-            }
-        }
-        gpool->set_min_jobs(std::getenv("NCX_IGPU_MIN") ? std::max(1, std::atoi(std::getenv("NCX_IGPU_MIN"))) : 3);
-        if (!good || !gpool->ok() || checked == 0 || !(worst < 0.05)) {
-            std::fprintf(stderr, "[ncx] integrated GPU experts: OFF (ready %d, %d experts checked, worst difference %.2f%%)\n", (int)good, checked, worst * 100);
-            gpool.reset();
-        } else {
-            std::fprintf(stderr, "[ncx] integrated GPU experts: ON, %.2f GiB of RAM shared, %d experts checked against the CPU, worst difference %.2f%%\n", win / 1073741824.0, checked, worst * 100);
-        }
-    }
+    setup_igpu_experts();
     // Split concurrent CPU miss compute + async background VRAM promotion calibration:
     // keep cpool alive on fast links so pageable/PACK misses (and optionally 1-2 cold pinned misses) compute in place
     // overlapped with GPU resident experts + mixer instead of stalling on staging copies or PCIe.
