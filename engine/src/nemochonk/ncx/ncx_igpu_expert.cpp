@@ -64,18 +64,19 @@ std::string table64(const char* name, const uint64_t* t, int n) {
 }
 constexpr int MAXJ = 96, SLOTS = 16, LATN = 768, FFN = 4096;
 constexpr size_t PAGE = 4096;
+constexpr uint32_t NOT_READY = 0x7fc0dead;  // a NaN no kernel produces: marks a result the integrated GPU has not written yet
 }  // namespace
 struct NcxIgpuExpertPool::Impl {
     NcxCpuExpertPool* cpu = nullptr;
     Cl cl;
-    H dev = nullptr, ctx = nullptr, q = nullptr, kdone = nullptr, kpages = nullptr, buf[2] = {nullptr, nullptr};
+    H dev = nullptr, ctx = nullptr, q = nullptr, kpages = nullptr, buf[2] = {nullptr, nullptr};
     struct Prog { H k1 = nullptr, k2 = nullptr; };
     std::map<int, Prog> progs;
     const uint8_t* base = nullptr;
     size_t bytes = 0, start[2] = {0, 0}, len[2] = {0, 0};
-    uint32_t* E = nullptr; float *X = nullptr, *Hh = nullptr, *Y = nullptr; volatile int* F = nullptr; uint64_t* O = nullptr;
+    uint32_t* E = nullptr; float *X = nullptr, *Hh = nullptr, *Y = nullptr; uint64_t* O = nullptr;
     bool alive = false, cpu_pending = false;
-    int seq = 0, min_jobs = 3;
+    int min_jobs = 3;
     std::vector<NcxCpuExpertJob> mine, rest;
     uint64_t n_igpu = 0, n_cpu = 0, batches = 0;
     void die(const char* why, int code) { if (alive) std::fprintf(stderr, "[ncx] integrated GPU experts: %s (%d); the CPU takes over\n", why, code); alive = false; }
@@ -92,8 +93,8 @@ struct NcxIgpuExpertPool::Impl {
         if (!dev) { std::fprintf(stderr, "[ncx] integrated GPU experts: no AMD integrated GPU found\n"); return false; }
         int e = 0; ctx = cl.clCreateContext(nullptr, 1, &dev, nullptr, nullptr, &e); if (e) return false;
         q = cl.clCreateCommandQueue(ctx, dev, 0, &e); if (e) return false;
-        E = svm<uint32_t>(4096); X = svm<float>(SLOTS * LATN * 4); Hh = svm<float>((size_t)MAXJ * FFN * 4); Y = svm<float>((size_t)MAXJ * LATN * 4); F = svm<int>(4096); O = svm<uint64_t>(4096);
-        return E && X && Hh && Y && F && O;
+        E = svm<uint32_t>(4096); X = svm<float>(SLOTS * LATN * 4); Hh = svm<float>((size_t)MAXJ * FFN * 4); Y = svm<float>((size_t)MAXJ * LATN * 4); O = svm<uint64_t>(4096);
+        return E && X && Hh && Y && O;
     }
     Prog* prog(int code) {
         const int t = ggml_type(code); if (!t) return nullptr;
@@ -111,7 +112,7 @@ struct NcxIgpuExpertPool::Impl {
         if (!e) {
             int a = 0, b = 0; p.k1 = cl.clCreateKernel(pr, "expert_a", &a); p.k2 = cl.clCreateKernel(pr, "expert_b", &b);
             if (a || b) p.k1 = nullptr;
-            if (!kdone) { kdone = cl.clCreateKernel(pr, "done", &a); kpages = cl.clCreateKernel(pr, "pages", &b); cl.clSetKernelArgSVMPointer(kdone, 0, (const void*)F); cl.clSetKernelArgSVMPointer(kdone, 1, E); }
+            if (!kpages) kpages = cl.clCreateKernel(pr, "pages", &b);
             if (p.k1) for (H k : {p.k1, p.k2}) { cl.clSetKernelArg(k, 0, 8, &buf[0]); cl.clSetKernelArg(k, 1, 8, &buf[1]); cl.clSetKernelArgSVMPointer(k, 2, E); }
             if (p.k1) { cl.clSetKernelArgSVMPointer(p.k1, 3, X); cl.clSetKernelArgSVMPointer(p.k1, 4, Hh); cl.clSetKernelArgSVMPointer(p.k2, 3, Hh); cl.clSetKernelArgSVMPointer(p.k2, 4, Y); }
         } else std::fprintf(stderr, "[ncx] integrated GPU experts: format %d did not build (%d)\n", t, e);
@@ -178,10 +179,10 @@ void NcxIgpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     Impl::Prog *p1 = nullptr, *p2 = nullptr;
     if ((int)I.mine.size() >= I.min_jobs) { p1 = I.prog(I.mine[0].c1); p2 = I.prog(I.mine[0].c2); }
     if (p1 && p2) {
-        size_t m = I.mine.size(), g1 = m * 6144, l1 = 192, g2 = m * 12288, l2 = 128, one = 1; I.E[1023] = (uint32_t)++I.seq;
+        size_t m = I.mine.size(), g1 = m * 6144, l1 = 192, g2 = m * 12288, l2 = 128;
+        std::fill_n(reinterpret_cast<uint32_t*>(I.Y), m * LATN, NOT_READY);
         int e = I.cl.clEnqueueNDRangeKernel(I.q, p1->k1, 1, nullptr, &g1, &l1, 0, nullptr, nullptr);
         if (!e) e = I.cl.clEnqueueNDRangeKernel(I.q, p2->k2, 1, nullptr, &g2, &l2, 0, nullptr, nullptr);
-        if (!e) e = I.cl.clEnqueueNDRangeKernel(I.q, I.kdone, 1, nullptr, &one, &one, 0, nullptr, nullptr);
         if (!e) e = I.cl.clFlush(I.q);
         if (e) { I.die("could not start work", e); p1 = nullptr; }
     } else p1 = nullptr;
@@ -194,8 +195,11 @@ void NcxIgpuExpertPool::wait() {
     Impl& I = *p_;
     if (I.cpu_pending) { I.cpu->wait(); I.cpu_pending = false; }
     if (I.mine.empty()) return;
-    const double t = now_ms(); bool late = false;
-    for (uint32_t k = 0; *I.F != I.seq; ++k) { _mm_pause(); if ((k & 4095) == 4095 && now_ms() - t > 2000.0) { late = true; break; } }
+    // Wait for the results themselves: a "done" flag can reach the CPU before the last of them (seen in 0.7% of batches).
+    const volatile uint32_t* y = reinterpret_cast<const volatile uint32_t*>(I.Y);
+    const double t = now_ms(); bool late = false; uint32_t spins = 0;
+    for (size_t i = 0; i < I.mine.size() * LATN && !late; ++i)
+        while (y[i] == NOT_READY) { _mm_pause(); if ((++spins & 4095) == 0 && now_ms() - t > 2000.0) { late = true; break; } }
     if (late) { I.die("no answer within 2 s", 0); I.cpu->run(I.mine.data(), (int)I.mine.size()); }
     else for (size_t i = 0; i < I.mine.size(); ++i) std::memcpy(I.mine[i].y, I.Y + i * LATN, LATN * 4);
     I.mine.clear();

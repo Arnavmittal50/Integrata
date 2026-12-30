@@ -40,6 +40,5 @@ kernel __attribute__((reqd_work_group_size(192,1,1))) void expert_a(global const
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
 kernel __attribute__((reqd_work_group_size(128,1,1))) void expert_b(global const ushort*W0,global const ushort*W1,global const uint*E,global const float*H,global float*Y){int wg=get_group_id(0),l=get_local_id(0),e=wg/96;int r0=(wg%96)*8;global const ushort*w=BASE(E[e*4+2]);float4 xx[8];LOADX(xx,H+e*4096+l*32);
  for(int i=0;i<8;i++){float a=work_group_reduce_add(group32(FMT,w+(size_t)(r0+i)*16*BLK(FMT)+(l>>3)*BLK(FMT),l&7,xx));if(l==0)Y[e*768+r0+i]=a;}}
-kernel void done(global volatile int*F,global const uint*E){F[0]=(int)E[1023];}
 kernel void pages(global const ulong*A,global ulong*O,ulong n){ulong g=get_global_id(0),t=0;for(ulong i=g;i<n;i+=256)t+=A[i*512]+A[i*512+511];O[g]=t;}
 )CL";
