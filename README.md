@@ -9,18 +9,19 @@ It's an experiment. It has only been tested on my laptop, so expect rough edges.
 
 ## Speed
 
-Tokens per second for three answers in a row, one run of each setup:
+Tokens per second for four answers in a row (three about code, then one on a new topic), average of 2-3 runs:
 
-| | 1st | 2nd | 3rd |
-|---|---|---|---|
-| Without the iGPU | 15.7 | 17.4 | 20.3 |
-| With the iGPU | 22.4 | 25.3 | 28.1 |
-| With the iGPU and a learned expert list | 25.4 | 28.5 | 32.2 |
+| | 1st | 2nd | 3rd | 4th |
+|---|---|---|---|---|
+| Without the iGPU | 16.4 | 17.6 | 20.2 | 18.0 |
+| With the iGPU | 22.8 | 26.1 | 28.9 | 25.0 |
+| With the iGPU and a learned expert list | 25.2 | 27.6 | 32.3 | 23.5 |
 
 Laptop: ASUS ProArt PX13, Ryzen AI 9 HX 370 (Radeon 890M), RTX 4050 6 GB, 32 GB RAM, Windows 11.
 Model: NemoChonk-Nano-95B-A7B, IQ2_XXS.
 
 The learned list counts which experts keep missing the NVIDIA card and loads them in a better order next time.
+It helped with code, but not with the new topic.
 
 ## What you need
 
