@@ -1,0 +1,27 @@
+# Integrata settings. Change a value, save, then run start.bat again.
+
+# Use the AMD integrated graphics: on or off
+IGPU = on
+
+# Guess ahead for more speed (needs the optional MTP file): on or off
+MTP = on
+
+# How much the model can remember, in tokens
+CONTEXT = 16384
+
+# GB of the model to keep in RAM. auto leaves about 5 GB free for Windows and other apps
+RAM_GB = auto
+
+# Before loading, ask other apps to give back memory they aren't using. Closes nothing: on or off
+TRIM_APPS = on
+
+# GB of that RAM the integrated graphics can use. Too much gives wrong results, so auto is safest
+IGPU_GB = auto
+
+# The chat page's address is http://127.0.0.1:PORT
+PORT = 8080
+
+# Only needed if start.bat can't find them. MODEL is the .gguf file, MTP_FILE the DMTP5 .strata file
+STRATA_FOLDER = auto
+MODEL = auto
+MTP_FILE = auto

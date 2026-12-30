@@ -34,25 +34,41 @@ are cheaper, so it pays off. On 8 small coding tasks it went from 29.9 to 41.1 t
 - An NVIDIA card
 - An AMD integrated GPU. Only the 890M has been tested. A 780M might work too. The tiny one in desktop Ryzen
   7000/9000 chips is probably slower than just using the CPU.
-- About 32 GB of RAM for the settings below
+- About 32 GB of RAM
+- [Strata](https://github.com/Niko1221/Strata/releases/latest) with NemoChonk GSQ-RCO-IQ2_XXS installed (28 GB)
 
-## Building
+## Running it
 
-There's no download yet. You need Visual Studio Build Tools, CMake, Ninja and CUDA. From the repo folder:
+1. Download the zip from [Releases](https://github.com/Arnavmittal50/Integrata/releases) and unzip it anywhere.
+2. Double-click `start.bat`. The chat opens in your browser.
+   Windows may warn you because the files aren't signed. The code is all here if you'd rather build it yourself.
+
+If Strata, the model or the optional MTP file is missing, it gives you the link and offers to install it for you.
+It doesn't change your Strata install. To remove it, delete the folder.
+
+To compare with and without the iGPU, change `IGPU = on` to `off` in `settings.txt` and start it again. The RAM,
+context size and MTP settings are in there too.
+
+It asks other apps to give back RAM they aren't using before it loads (`TRIM_APPS`). It doesn't close anything.
+Close games and other big apps yourself, because being short on RAM makes it much slower.
+
+## Building it yourself
+
+You need Visual Studio Build Tools, CMake, Ninja and CUDA. From the repo folder:
 
 ```
 cmake -G Ninja -S engine/src/nemochonk -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_CUDA_FLAGS="-Xcompiler=/Zc:preprocessor"
 cmake --build build --target ncx
 ```
 
-`89` is for RTX 40 cards. Use `86` for RTX 30 and `75` for RTX 20 (I haven't tried those).
+`89` is for RTX 40 cards. Use `120` for RTX 50, `86` for RTX 30 and `75` for RTX 20 (I haven't tried those).
 
-This gives you `ncx.exe`, which replaces the `strata-nemochonk` engine in a normal Strata install.
-Keep a copy of the original.
+Copy `build/ncx.exe` into the `windows` folder as `integrata-engine.exe` and run `start.bat` there.
 
-## Settings
+## Settings without start.bat
 
-The iGPU is off by default. These are the settings behind the learned list row in the table:
+`start.bat` sets all of this for you. In the engine itself the iGPU is off by default. These are the settings behind
+the learned list row in the table:
 
 ```
 NCX_IGPU=1
