@@ -1716,7 +1716,7 @@ struct Engine {
     int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
     void enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect);
     void setup_igpu_experts();
-    double igpu_cpu_difference(const std::vector<int>& experts, int& checked);
+    double igpu_cpu_difference(const std::vector<int>& experts, int& checked, double* igpu_ms = nullptr, double* cpu_ms = nullptr);
     void forward(const int* ids, int T);
     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
@@ -2272,8 +2272,8 @@ void Engine::alloc_row_scratch(size_t T) {
 // Routed-expert storage: FULL (exact copy of Section 4 in VRAM) when the budget allows, else a POOL of uniform slots.
 // ---------------------------------------------------------------------------------------------
 // Runs the given experts on the integrated GPU and on the CPU with the same input; returns the worst relative difference.
-// `checked` grows by the number of experts the integrated GPU could take.
-double Engine::igpu_cpu_difference(const std::vector<int>& experts, int& checked) {
+// `checked` grows by the number of experts the integrated GPU could take; igpu_ms and cpu_ms, when given, get the time each took.
+double Engine::igpu_cpu_difference(const std::vector<int>& experts, int& checked, double* igpu_ms, double* cpu_ms) {
     std::vector<float> z(LAT), y_igpu(experts.size() * LAT), y_cpu(experts.size() * LAT);
     for (int i = 0; i < LAT; ++i) z[(size_t)i] = 0.05f * (float)((i * 37) % 41 - 20);
     std::vector<ncx::NcxCpuExpertJob> igpu_jobs, cpu_jobs;
@@ -2290,10 +2290,14 @@ double Engine::igpu_cpu_difference(const std::vector<int>& experts, int& checked
     }
     if (igpu_jobs.empty()) return 0;
     gpool->set_min_jobs(1);
+    const double t0 = now_s();
     gpool->submit(igpu_jobs.data(), (int)igpu_jobs.size());
     gpool->wait();
-    gpool->set_min_jobs(igpu_min_jobs);
+    const double t1 = now_s();
     cpool->run(cpu_jobs.data(), (int)cpu_jobs.size());
+    if (igpu_ms) *igpu_ms = (t1 - t0) * 1e3;
+    if (cpu_ms) *cpu_ms = (now_s() - t1) * 1e3;
+    gpool->set_min_jobs(igpu_min_jobs);
     double worst = 0;
     for (size_t k = 0; k < igpu_jobs.size(); ++k) {
         double diff = 0, norm = 1e-30;
@@ -2330,7 +2334,22 @@ void Engine::setup_igpu_experts() {
     good = good && gpool->ok() && checked > 0 && worst < 0.05;
     std::fprintf(stderr, "[ncx] integrated GPU experts: %s, %.2f GiB of RAM shared, %d experts checked against the CPU, worst difference %.2f%%\n",
                  good ? "ON" : "OFF", bytes / 1073741824.0, checked, worst * 100);
-    if (!good) { gpool.reset(); igpu_ram_end = 0; }
+    if (!good) { gpool.reset(); igpu_ram_end = 0; return; }
+    // Speed: the median time for 6 experts of one layer (about what a step misses), a different layer each time. Only a hint, it changes nothing.
+    std::vector<double> igpu_ms, cpu_ms;
+    for (int rep = 0; rep < 40; ++rep) {
+        const int base_g = (rep * 5 % (int)(tier.pageable_off.size() / NEXP)) * NEXP;
+        std::vector<int> sample;
+        for (int e = 0; e < NEXP && sample.size() < 6; ++e) { const int g = base_g + (e * 37 + rep * 11) % NEXP; if (in_igpu_ram(g)) sample.push_back(g); }
+        double a = 0, b = 0;
+        igpu_cpu_difference(sample, checked, &a, &b);
+        if (rep >= 10 && sample.size() == 6) { igpu_ms.push_back(a); cpu_ms.push_back(b); }  // the first ones wake both up
+    }
+    if (igpu_ms.empty()) return;
+    std::sort(igpu_ms.begin(), igpu_ms.end());
+    std::sort(cpu_ms.begin(), cpu_ms.end());
+    const double a = igpu_ms[igpu_ms.size() / 2], b = cpu_ms[cpu_ms.size() / 2];
+    std::fprintf(stderr, "[ncx] integrated GPU speed: 6 experts in %.2f ms, the CPU needs %.2f ms%s\n", a, b, a > b ? " - WARNING: it looks slower than the CPU here" : "");
 }
 
 void Engine::setup_experts() {

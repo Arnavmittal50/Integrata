@@ -91,6 +91,8 @@ struct NcxIgpuExpertPool::Impl {
             for (unsigned d = 0; d < nd && d < 8; ++d) { unsigned uma = 0; cl.clGetDeviceInfo(ds[d], 0x1035, 4, &uma, nullptr); if (uma) { dev = ds[d]; break; } }
         }
         if (!dev) { std::fprintf(stderr, "[ncx] integrated GPU experts: no AMD integrated GPU found\n"); return false; }
+        char name[256] = {}; cl.clGetDeviceInfo(dev, 0x4038, sizeof name - 1, name, nullptr);  // CL_DEVICE_BOARD_NAME_AMD
+        std::fprintf(stderr, "[ncx] integrated GPU: %s\n", name);
         int e = 0; ctx = cl.clCreateContext(nullptr, 1, &dev, nullptr, nullptr, &e); if (e) return false;
         q = cl.clCreateCommandQueue(ctx, dev, 0, &e); if (e) return false;
         E = svm<uint32_t>(4096); X = svm<float>(SLOTS * LATN * 4); Hh = svm<float>((size_t)MAXJ * FFN * 4); Y = svm<float>((size_t)MAXJ * LATN * 4); O = svm<uint64_t>(4096);
