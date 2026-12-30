@@ -2,16 +2,17 @@
 
 A fork of [Strata](https://github.com/Niko1221/Strata) that uses AMD integrated graphics instead of the CPU for experts not in VRAM. 
 
-I have a laptop with an RTX 4050 6gb and 32gb ram, while running local models like qwen 35 and mistral 5 nano, i found that strata put most of the model on my cpu and its ram. 
-My bottleneck on mistral 5 nano ended up being my CPU compute, especially at heavier quantization where the cpu struggled to unpack the weights. So I decided to try using my 890M iGPU which shared the same 32gb memory to replace the CPU. I ended up seeing tokens per second on coding go from 20 - 40. 
+I have a laptop with an RTX 4050 6gb and 32gb ram, while running local models like qwen 35 and NemoChonk (Mistral 5) nano, i found that strata put most of the model on my cpu and its ram. 
+My bottleneck on NemoChonk nano ended up being my CPU compute, especially at heavier quantization where the cpu struggled to unpack the weights. So I decided to try using my 890M iGPU which shared the same 32gb memory to replace the CPU. 
+With all the changes, I ended up seeing tokens per second on coding go from 20 - 40 (iGPU, learned list, MTP). 
 There were a few main reasons
-- Very little of mistral 5 nano was on my vram, so the CPU had to do a lot of work each token meaning that there was a lot of room for speedup
-- Each time the iGPU is given a task, it takes about 100 microseconds to start doing it, but each expert it does after that is considerably faster than cpu.
+- Very little of NemoChonk nano was on my vram, so the CPU had to do a lot of work each token meaning that there was a lot of room for speedup
+- Each time the iGPU is given a task, it takes time to start doing it, but each expert it does after that is considerably faster than cpu.
 - Due to this, models with heavy quantization that mostly overflow to ram is where the biggest improvements will lie.
 - Additionally, using the iGPU greatly increased the speed of verifying MTP.
-    - Before using the iGPU, MTP actually lowered my TPS, but with the iGPU it resulted in a 30% gain. 
+    - Before using the iGPU, MTP made little difference to my TPS, but with the iGPU it resulted in about a 30% gain (biggest gain in coding). 
 
-It's an experiment. It has only been tested on my laptop, so expect rough edges.
+It's an experiment. The igpu part is only set up for NemoChonk nano and it has only been tested on my laptop, and only on the GSQ-RCO IQ2_XXS quant of Nemochonk nano so expect rough edges.
 
 ## Speed
 
