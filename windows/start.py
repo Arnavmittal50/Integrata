@@ -102,13 +102,17 @@ def find_config(strata, model):
     return min(found, key=lambda x: x[:2])[1:] if found else (None, None)
 
 
-def install_model(control):
+def install_model(control, model):
     command = [sys.executable, os.path.join(control, "strata.py"), "install", "--setup", "--family", "nemochonk",
-               "--model", "GSQ-RCO-IQ2_XXS", "--no-start", "--yes"]
+               "--model", "GSQ-RCO-IQ2_XXS", "--vision", "no", "--no-start", "--yes"]
+    if model:
+        command += ["--gguf-dir", os.path.dirname(model)]
     print("\n NemoChonk isn't installed in Strata, or I couldn't find it.\n"
           f"\n Install it in Strata: choose NemoChonk, size GSQ-RCO-IQ2_XXS (28 GB)\n Model page: {MODEL_PAGE}"
+          "\n Already have the .gguf file? Answer n, set MODEL in settings.txt to it and run start.bat again.\n"
           "\n Or let Strata's own command do it from here:\n   " + subprocess.list2cmdline(command) + "\n")
-    if not yes("Run that command now? It downloads about 28 GB."):
+    size = "It uses your file and downloads about 1 GB of other parts." if model else "It downloads about 29 GB."
+    if not yes("Run that command now? " + size):
         sys.exit(1)
     if subprocess.run(command, cwd=control).returncode:
         stop("Strata's install didn't finish. The lines above say why. Running start.bat again continues the download.")
@@ -182,7 +186,7 @@ def main():
         stop(f"MODEL in settings.txt points to a file that isn't there: {model}")
     file, config = find_config(strata, model)
     if not config:
-        install_model(control)
+        install_model(control, model)
         file, config = find_config(strata, model)
         if not config:
             stop("I still can't find NemoChonk. Set MODEL in settings.txt to its .gguf file.")
@@ -223,6 +227,9 @@ def main():
     config.update(exe=os.path.join(HERE, "integrata-engine.exe"), args=args, user_args=args[2:], env=env, mtp=mtp, log=log,
                   port=port, cwd=control, lib_dirs=[max(libraries, key=os.path.getmtime)])
     config.pop("args_written", None)
+    # Text only: Strata's image reader takes 1.7 GB of video memory, which leaves no room for experts on a 6 GB card.
+    for key in [k for k in config if "vision" in k]:
+        del config[key]
     with open(os.path.join(HERE, "running.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=1)
     if os.path.exists(log):

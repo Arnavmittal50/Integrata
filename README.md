@@ -42,16 +42,22 @@ are cheaper, so it pays off. On 8 small coding tasks it went from 29.9 to 41.1 t
 - An AMD integrated GPU. Only the 890M has been tested. A 780M might work too. The tiny one in desktop Ryzen
   7000/9000 chips is probably slower than just using the CPU.
 - About 32 GB of RAM
-- [Strata](https://github.com/Niko1221/Strata/releases/latest) with NemoChonk GSQ-RCO-IQ2_XXS installed (28 GB)
+- [Strata](https://github.com/Niko1221/Strata/releases/latest) with NemoChonk GSQ-RCO-IQ2_XXS installed (28 GB). `start.bat` can install both.
 
 ## Running it
 
-1. Download the zip from [Releases](https://github.com/Arnavmittal50/Integrata/releases) and unzip it anywhere.
+1. Download `Integrata-windows.zip` (not "Source code") from [Releases](https://github.com/Arnavmittal50/Integrata/releases) and unzip it anywhere.
 2. Double-click `start.bat`. The chat opens in your browser.
    Windows may warn you because the files aren't signed. The code is all here if you'd rather build it yourself.
 
 If Strata, the model or the optional MTP file is missing, it gives you the link and offers to install it for you.
-It doesn't change your Strata install. To remove it, delete the folder.
+If you have everything already, it doesn't change your Strata install. To remove Integrata, delete its folder. Strata and
+the model are stored separately and stay.
+
+Already have the model file, but Strata doesn't know about it? Answer `n` to the download, set `MODEL` in `settings.txt`
+to the `.gguf` file and run `start.bat` again. It uses your file instead of downloading 28 GB.
+
+If the model download gets interrupted, run `start.bat` again and it continues. It goes into Strata's own folder on your C: drive.
 
 To compare with and without the iGPU, change `IGPU = on` to `off` in `settings.txt` and start it again. The RAM,
 context size and MTP settings are in there too.
@@ -113,6 +119,7 @@ All of this leaves only about 2 GB of RAM free. With less RAM, lower `NCX_IGPU_G
 
 ## Known problems
 
+- Text only. Strata's image reader needs 1.7 GB of video memory, which doesn't fit next to this on a 6 GB card.
 - Sharing more than about 15.5 GB with the iGPU made it read wrong data on my laptop, without any error. There's a
   check at startup, but keep `--ram-gib 0` and don't raise `NCX_IGPU_GIB` much.
 - The iGPU's results differ slightly from the CPU's (about 1.2% at worst in the startup check). It passed 8 out of 8
