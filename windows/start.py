@@ -97,12 +97,12 @@ def find_config(strata, model):
             continue
         if model:
             config["args"][config["args"].index("--model") + 1] = file = model
-        if file.lower().endswith(".gguf") and os.path.isfile(file) and os.path.isdir(config.get("tokenizer") or ""):
+        if file.lower().endswith(".gguf") and os.path.isfile(file):
             found.append(("iq2_xxs" not in file.lower(), file, config))
     return min(found, key=lambda x: x[:2])[1:] if found else (None, None)
 
 
-def install_model(control, model):
+def install_model(strata, control, model):
     command = [sys.executable, os.path.join(control, "strata.py"), "install", "--setup", "--family", "nemochonk",
                "--model", "GSQ-RCO-IQ2_XXS", "--vision", "no", "--no-start", "--yes"]
     if model:
@@ -112,8 +112,12 @@ def install_model(control, model):
           "\n Already have the .gguf file? Answer n, set MODEL in settings.txt to it and run start.bat again.\n"
           "\n Or let Strata's own command do it from here:\n   " + subprocess.list2cmdline(command) + "\n")
     size = "It uses your file and downloads about 1 GB of other parts." if model else "It downloads about 29 GB."
+    if not model and glob.glob(os.path.join(strata, "Strata-data", "models", "nemochonk", "*.gguf.part")):
+        size = "Part of the 28 GB is already here, so it continues from there."
     if not yes("Run that command now? " + size):
         sys.exit(1)
+    print("\n Strata does this part. It may say that it can't use NVIDIA and AMD together, that it will be slow or that drafting"
+          "\n is off. That is about Strata's own engine. Integrata uses a different one afterwards.\n", flush=True)
     if subprocess.run(command, cwd=control).returncode:
         stop("Strata's install didn't finish. The lines above say why. Running start.bat again continues the download.")
 
@@ -186,7 +190,7 @@ def main():
         stop(f"MODEL in settings.txt points to a file that isn't there: {model}")
     file, config = find_config(strata, model)
     if not config:
-        install_model(control, model)
+        install_model(strata, control, model)
         file, config = find_config(strata, model)
         if not config:
             stop("I still can't find NemoChonk. Set MODEL in settings.txt to its .gguf file.")
@@ -249,4 +253,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        stop("Stopped. Anything already downloaded is kept, and running start.bat again continues from there.")

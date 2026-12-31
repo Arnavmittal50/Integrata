@@ -43,6 +43,7 @@ are cheaper, so it pays off. On 8 small coding tasks it went from 29.9 to 41.1 t
   7000/9000 chips is probably slower than just using the CPU.
 - About 32 GB of RAM
 - [Strata](https://github.com/Niko1221/Strata/releases/latest) with NemoChonk GSQ-RCO-IQ2_XXS installed (28 GB). `start.bat` can install both.
+- About 35 GB of free space on your C: drive if you still need to download everything
 
 ## Running it
 
@@ -56,6 +57,9 @@ the model are stored separately and stay.
 
 Already have the model file, but Strata doesn't know about it? Answer `n` to the download, set `MODEL` in `settings.txt`
 to the `.gguf` file and run `start.bat` again. It uses your file instead of downloading 28 GB.
+
+While installing, Strata may say that it can't use NVIDIA and AMD together, that it will be slow or that drafting is off.
+That is about its own engine. When Integrata starts, look for `iGPU: ON, passed its check against the CPU`.
 
 If the model download gets interrupted, run `start.bat` again and it continues. It goes into Strata's own folder on your C: drive.
 
