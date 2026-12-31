@@ -1,4 +1,4 @@
-# Integrata
+
 
 A fork of [Strata](https://github.com/Niko1221/Strata) that uses AMD integrated graphics instead of the CPU for experts not in VRAM. 
 
