@@ -1,5 +1,5 @@
 """Starts NemoChonk with the Integrata engine and Strata's own server and chat page. Run start.bat, not this file."""
-import ctypes, glob, hashlib, json, os, subprocess, sys, threading, time
+import codecs, ctypes, glob, hashlib, json, os, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GB = 2 ** 30
@@ -102,24 +102,70 @@ def find_config(strata, model):
     return min(found, key=lambda x: x[:2])[1:] if found else (None, None)
 
 
+# Strata's installer describes its own engine. When it prints the text on the left, we add the note on the right below it.
+NOTES = [
+    ("one on each, is not supported yet", "That's fine, it's only about Strata's own engine. Ours uses both at the same time."),
+    ("most experts stay on the CPU", "That's fine, your AMD graphics will do most of that work instead of the CPU."),
+    ("] context: ", "We use our own number instead: CONTEXT in settings.txt."),
+    ("are read from the SSD (slow)", "This is only Strata's estimate. We pick how much RAM to use when it starts."),
+    ("drafting (DMTP5): off", "We turn this on ourselves. If the optional MTP file is missing, it asks you next."),
+]
+
+
+def run_with_notes(command, cwd):
+    """Runs Strata's installer, shows its output as it comes and adds our notes. Returns its exit code."""
+    process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1"})
+    decoder, line, held = codecs.getincrementaldecoder("utf-8")("replace"), "", ""
+    try:
+        while data := process.stdout.read1(65536):
+            text = held + decoder.decode(data)
+            held = "\r" if text.endswith("\r") else ""  # may be the first half of a line end
+            text = text[:len(text) - len(held)].replace("\r\n", "\n")
+            for piece in text.splitlines(keepends=True) if "\n" in text else [text]:
+                print(piece, end="", flush=True)
+                line = (line + piece).rsplit("\r", 1)[-1]  # progress lines start over with \r
+                if piece.endswith("\n"):
+                    for words, note in NOTES:
+                        if words in line:
+                            print("       >> Integrata: " + note, flush=True)
+                    line = ""
+        return process.wait()
+    except KeyboardInterrupt:
+        try:
+            process.communicate(timeout=10)  # Ctrl+C reached Strata too, so let it finish saving
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            process.kill()
+        raise
+
+
 def install_model(strata, control, model):
     command = [sys.executable, os.path.join(control, "strata.py"), "install", "--setup", "--family", "nemochonk",
                "--model", "GSQ-RCO-IQ2_XXS", "--vision", "no", "--no-start", "--yes"]
     if model:
         command += ["--gguf-dir", os.path.dirname(model)]
-    print("\n NemoChonk isn't installed in Strata, or I couldn't find it.\n"
-          f"\n Install it in Strata: choose NemoChonk, size GSQ-RCO-IQ2_XXS (28 GB)\n Model page: {MODEL_PAGE}"
-          "\n Already have the .gguf file? Answer n, set MODEL in settings.txt to it and run start.bat again.\n"
-          "\n Or let Strata's own command do it from here:\n   " + subprocess.list2cmdline(command) + "\n")
-    size = "It uses your file and downloads about 1 GB of other parts." if model else "It downloads about 29 GB."
-    if not model and glob.glob(os.path.join(strata, "Strata-data", "models", "nemochonk", "*.gguf.part")):
-        size = "Part of the 28 GB is already here, so it continues from there."
-    if not yes("Run that command now? " + size):
+    folder = os.path.join(strata, "Strata-data", "models", "nemochonk")
+    if model:
+        print("\n Strata doesn't know your model file yet, so its installer has to run once."
+              "\n It uses your file and downloads about 1 GB of other parts.")
+    elif glob.glob(os.path.join(folder, "*IQ2_XXS.gguf")):
+        print("\n The 28 GB model is already downloaded, but Strata's install didn't finish."
+              "\n Continuing only adds the small missing parts. It does NOT download the model again.")
+    elif glob.glob(os.path.join(folder, "*IQ2_XXS.gguf.part")):
+        print("\n Part of the 28 GB model is already downloaded. Continuing picks up from there.")
+    else:
+        print("\n NemoChonk isn't installed in Strata, or I couldn't find it.\n"
+              f"\n Install it in Strata: choose NemoChonk, size GSQ-RCO-IQ2_XXS (28 GB)\n Model page: {MODEL_PAGE}"
+              "\n Already have the .gguf file? Answer n, set MODEL in settings.txt to it and run start.bat again.\n"
+              "\n Or let Strata's own installer do it from here. It downloads about 29 GB.")
+    print("\n The command:\n   " + subprocess.list2cmdline(command) + "\n")
+    if not yes("Run it now?"):
         sys.exit(1)
-    print("\n Strata does this part. It may say that it can't use NVIDIA and AMD together, that it will be slow or that drafting"
-          "\n is off. That is about Strata's own engine. Integrata uses a different one afterwards.\n", flush=True)
-    if subprocess.run(command, cwd=control).returncode:
+    print("\n Strata does this part. Lines starting with >> are from Integrata."
+          "\n If it gets stuck, press Ctrl+C and run start.bat again. It keeps the finished parts.\n", flush=True)
+    if run_with_notes(command, control):
         stop("Strata's install didn't finish. The lines above say why. Running start.bat again continues the download.")
+    print("\n Strata's part is done. Ignore any start command above: Integrata starts by itself now.\n", flush=True)
 
 
 def install_mtp(target):
@@ -253,7 +299,8 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="replace")
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        stop("Stopped. Anything already downloaded is kept, and running start.bat again continues from there.")
+        stop("Stopped. Finished parts of a download are kept, and running start.bat again continues from there.")

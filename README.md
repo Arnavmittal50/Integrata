@@ -61,7 +61,7 @@ to the `.gguf` file and run `start.bat` again. It uses your file instead of down
 While installing, Strata may say that it can't use NVIDIA and AMD together, that it will be slow or that drafting is off.
 That is about its own engine. When Integrata starts, look for `iGPU: ON, passed its check against the CPU`.
 
-If the model download gets interrupted, run `start.bat` again and it continues. It goes into Strata's own folder on your C: drive.
+If the download gets stuck, press Ctrl+C. Run `start.bat` again and it continues from the finished parts. It goes into Strata's own folder on your C: drive.
 
 To compare with and without the iGPU, change `IGPU = on` to `off` in `settings.txt` and start it again. The RAM,
 context size and MTP settings are in there too.
